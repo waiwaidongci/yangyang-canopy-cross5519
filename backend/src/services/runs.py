@@ -39,6 +39,9 @@ def validate_settings(settings):
     checked = {}
     for key, parameter in parameters.items():
         value = settings.get(key, parameter['default'])
+        if parameter.get('optional') and value is None:
+            checked[key] = None
+            continue
         if not math.isfinite(value) or not parameter['min'] <= value <= parameter['max']:
             raise ValueError(f"{parameter['label']}超出范围")
         if parameter['step'] == 1 and value != int(value):

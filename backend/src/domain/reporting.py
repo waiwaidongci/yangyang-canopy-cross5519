@@ -4,9 +4,7 @@ from collections import Counter
 
 from .evaluation import HoldoutEvaluation, ScoredSeam
 from .features import CROSS_TERM, EDGE_TERM, SEAM_TERM, CrossModel, Support, feature_key, pair_of
-
-
-RECHECK_MM = 8.0
+from .offline import RECHECK_MM, TERM_LABELS, OfflinePackage
 
 
 def _table(key: str, title: str, labels: dict[str, str], rows: list[dict]) -> dict:
@@ -101,8 +99,55 @@ def _coefficients(model: CrossModel) -> dict:
     }, rows)
 
 
+def _offline_tables(package: OfflinePackage) -> list[dict]:
+    term_rows = [{
+        "feature_key": "intercept", "term": "截距",
+        "coefficient_mm": package.intercept, "occupies_slot": 0,
+    }]
+    for key in sorted(package.terms):
+        kind = key.split(":", 1)[0]
+        term_rows.append({
+            "feature_key": key, "term": TERM_LABELS.get(kind, kind),
+            "coefficient_mm": package.terms[key], "occupies_slot": 1,
+        })
+    terms_table = _table("offline_terms", "装台终端离线系数（千分位）", {
+        "feature_key": "特征键", "term": "系数类型",
+        "coefficient_mm": "系数（mm）", "occupies_slot": "是否占用名额",
+    }, term_rows)
+
+    side_rows = []
+    for rank, check in enumerate(sorted(
+            package.side_checks, key=lambda item: (-item.offline_mm, item.row["id"])), start=1):
+        side_rows.append({
+            "priority": rank, "id": check.row["id"], "lot_id": check.row["lot_id"],
+            "seam_type": check.row["seam_type"], "edge_finish": check.row["edge_finish"],
+            "reviewed_mm": round(check.full_mm, 4), "offline_mm": round(check.offline_mm, 4),
+            "reviewed_side": "高侧（≥8mm）" if check.high_side else "低侧（<8mm）",
+            "offline_side": "高侧（≥8mm）" if check.offline_mm >= RECHECK_MM else "低侧（<8mm）",
+            "consistent": "一致" if check.consistent else "不一致",
+        })
+    side_table = _table("offline_side_check", "离线模型 8 毫米侧别复核", {
+        "priority": "按离线估计排序", "id": "缝位编号", "lot_id": "裁缝批次",
+        "seam_type": "缝型", "edge_finish": "布边处理",
+        "reviewed_mm": "已复核模型估计（mm）", "offline_mm": "离线模型估计（mm）",
+        "reviewed_side": "已复核侧别", "offline_side": "离线侧别", "consistent": "侧别是否一致",
+    }, side_rows)
+
+    meta_table = _table("offline_version", "离线版本与名额", {
+        "version": "离线版本号", "capacity": "名额上限", "terms_used": "实际占用名额",
+        "max_abs_error_mm": "留出最大峰高误差（mm）", "worst_holdout_id": "误差最大的留出缝位",
+    }, [{
+        "version": package.version, "capacity": package.capacity,
+        "terms_used": package.terms_used,
+        "max_abs_error_mm": round(package.max_abs_error_mm, 4),
+        "worst_holdout_id": package.worst_holdout_id,
+    }])
+    return [meta_table, terms_table, side_table]
+
+
 def build_report(
     model: CrossModel, holdout: HoldoutEvaluation, pending: list[ScoredSeam],
+    offline: OfflinePackage | None = None,
 ) -> dict:
     fallback = sum(batch.rows - batch.crossed for batch in holdout.batches)
     gain_mm = round(holdout.gain, 4)
@@ -119,6 +164,25 @@ def build_report(
     if not pending:
         warnings.append("当前没有待抽检批次，复检清单为空。")
 
+    tables = [
+        _pairs(model, holdout, pending), _batches(holdout), _held_records(holdout),
+        _pending_records(pending), _coefficients(model),
+    ]
+    offline_summary = None
+    if offline is None:
+        warnings.append(
+            "当前名额下没有满足 8 毫米侧别约束的离线选法，本次不导出离线版本，"
+            "同名额重试前请先放宽名额或调整台账。")
+    else:
+        tables.extend(_offline_tables(offline))
+        offline_summary = {
+            "version": offline.version,
+            "capacity": offline.capacity,
+            "terms_used": offline.terms_used,
+            "max_abs_error_mm": round(offline.max_abs_error_mm, 4),
+            "pending_side_consistent": all(check.consistent for check in offline.side_checks),
+        }
+
     return {
         "summary": (
             f"训练阶段启用 {len(model.offsets)} 个交叉组合。两种方案共用主效应，"
@@ -130,9 +194,7 @@ def build_report(
             "交叉 MAE（mm）": round(holdout.cross_mae, 4), "MAE 改善（mm）": gain_mm,
             "留出交叉覆盖率（%）": round(holdout.coverage, 2),
         },
-        "tables": [
-            _pairs(model, holdout, pending), _batches(holdout), _held_records(holdout),
-            _pending_records(pending), _coefficients(model),
-        ],
+        "offline": offline_summary,
+        "tables": tables,
         "warnings": warnings,
     }
